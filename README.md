@@ -2,6 +2,8 @@
 
 [![GitHub stars](https://img.shields.io/github/stars/KindOfNerdy/ember-card?style=social)](https://github.com/KindOfNerdy/ember-card)
 
+> **Built with AI.** The code and docs of this card are written with AI. I test it on my own Ember mug.
+
 A Lovelace card for Ember mugs, cups, tumblers and travel mugs set up with the [Ember Mug integration](https://github.com/sopelj/hass-ember-mug-component). One card shows all of them, however many you have: temperature, keep warm, target temperature, presets, fill level, battery and LED color. Colors, fonts and texts follow your Home Assistant theme, your profile's primary and accent color and your language (English and German included). Unofficial; not affiliated with or endorsed by Ember Technologies, product names are trademarks of their respective owners.
 
 <img src="docs/screenshot-en.png" alt="The card with a mug keeping coffee warm, a cup without keep warm and a travel mug that is asleep" width="320">
