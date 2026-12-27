@@ -19,7 +19,7 @@ A Lovelace card for Ember mugs, cups, tumblers and travel mugs set up with the [
 
 Target and presets are only shown while keep warm is on. On a wide card the devices sit next to each other.
 
-**Row (`mode: row`):** one tile-sized row per device that is awake, for a "what's running" section: picture with the battery badge, name, temperature → target and state, a thin fill-level bar and the keep warm button. Devices that are asleep are left out; when all are asleep, the card takes no room. Tapping the row opens the more-info dialog, or runs your own `tap_action`.
+**Row (`mode: row`):** one tile-sized row per device that is awake, for a "what's running" section: picture, name, battery level, temperature → target and state, a thin fill-level bar and the keep warm button. Devices that are asleep are left out; when all are asleep, the card takes no room. Tapping the row opens the more-info dialog, or runs your own `tap_action`.
 
 <img src="docs/screenshot-row.png" alt="Rows for three mugs in use: one keeping coffee warm, one heating up, a cup without keep warm" width="560">
 

@@ -6,7 +6,7 @@
  * from the Home Assistant theme.
  */
 
-const CARD_VERSION = "0.2.4";
+const CARD_VERSION = "0.2.5";
 const PLATFORM = "ember_mug";
 const MODES = ["full", "row"];
 const PARTS = ["picture", "level", "keep_warm", "target", "presets", "battery", "led"];
@@ -756,7 +756,6 @@ class EmberCard extends HTMLElement {
     const target = this._target(dev);
     const unit = curSt?.attributes?.unit_of_measurement || lim.unit;
     const statusText = state ? this._t(`st_${state}`) : this._t("st_unknown");
-    const batState = this._shows("battery") ? this._batState(batVal, charging) : "";
 
     // "58 °C → 57 °C · Perfekt"; empty or no reading: just the state
     let line = `<span style="color:${STATE_COLOR[state] || "inherit"}">${esc(statusText)}</span>`;
@@ -765,12 +764,17 @@ class EmberCard extends HTMLElement {
       const goal = ctrl?.state === "on" && target != null ? this._fmtTemp(target, lim.unit) : now;
       line = `<span class="t-temp">${esc(now)}${goal !== now ? ` → ${esc(goal)}` : ""}</span> · ${line}`;
     }
+    // the coloured icon next to the percentage is enough here, no badge on the picture
+    const battery =
+      this._shows("battery") && batVal != null
+        ? `<span class="bat-v t-bat bat-${this._batState(batVal, charging)}" role="img" aria-label="${this._t(charging ? "charging" : "battery")}: ${Math.round(batVal)} %"><ha-icon icon="${this._batIcon(batVal, charging)}"></ha-icon>${Math.round(batVal)} %</span>`
+        : "";
     const main = dev.e.current_temp || dev.e.state;
     return `
       <ha-card class="tile" data-tap="${esc(main)}" role="button" tabindex="0" aria-label="${esc(dev.name)}"><div class="t-in">
-        <div class="t-icon">${this._pic(dev, level, this._ledColor(dev), false, batState)}</div>
+        <div class="t-icon">${this._pic(dev, level, this._ledColor(dev), false)}</div>
         <div class="text">
-          <div class="r-name">${esc(dev.name)}</div>
+          <div class="t-head"><div class="r-name">${esc(dev.name)}</div>${battery}</div>
           <div class="sub t-line">${line}</div>
           ${state !== "empty" ? this._levelBar(level) : ""}
         </div>
@@ -906,9 +910,10 @@ class EmberCard extends HTMLElement {
       .t-icon .pic { width: 32px; }
       .t-icon .icon { --mdc-icon-size: 24px; color: var(--accent-color, var(--primary-color)); }
       .t-icon .inner { fill: var(--secondary-background-color); }
-      .t-icon .badge { width: 16px; height: 16px; top: -6px; right: -7px; box-shadow: 0 0 0 2px var(--card-background-color); }
-      .t-icon .badge ha-icon { --mdc-icon-size: 11px; }
-      .tile .r-name { line-height: 20px; }
+      .tile .r-name { line-height: 20px; min-width: 0; }
+      .t-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .t-bat { flex: none; font-size: 12px; line-height: 20px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+      .t-bat ha-icon { --mdc-icon-size: 14px; }
       .t-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; }
       .t-temp { color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
       .tile .bar { margin-top: 4px; height: 3px; border-radius: 2px; }
