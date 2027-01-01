@@ -6,7 +6,7 @@
  * from the Home Assistant theme.
  */
 
-const CARD_VERSION = "0.2.5";
+const CARD_VERSION = "0.2.6";
 const PLATFORM = "ember_mug";
 const MODES = ["full", "row"];
 const PARTS = ["picture", "level", "keep_warm", "target", "presets", "battery", "led"];
@@ -145,6 +145,31 @@ const esc = (s) =>
 const toHex = (rgb) => "#" + rgb.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
 const fromHex = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 
+const num = (st) => (st && !OFF.includes(st.state) && Number.isFinite(Number(st.state)) ? Number(st.state) : null);
+
+// What can be picked on the card: its entity, the action that sends it with the name of its
+// field, what the device reports, and when that is the picked value.
+const PICKS = {
+  target: {
+    key: "target_temp",
+    action: ["number", "set_value", "value"],
+    read: num,
+    same: (a, b) => Math.abs(a - b) < 0.05,
+  },
+  preset: {
+    key: "temperature_preset",
+    action: ["select", "select_option", "option"],
+    read: (st) => st?.state,
+    same: (a, b) => a === b,
+  },
+  led: {
+    key: "led",
+    action: ["light", "turn_on", "rgb_color"],
+    read: (st) => st?.attributes?.rgb_color ?? null,
+    same: (a, b) => a.every((v, i) => Math.abs(v - b[i]) <= 3),
+  },
+};
+
 // ---- device shapes ------------------------------------------------------------
 // Drawn in a 100×100 box: body, inner (liquid) area, optional handle, LED position.
 function shapeFor(model) {
@@ -182,13 +207,58 @@ const SHAPES = {
   },
 };
 
+// ---- redrawing ------------------------------------------------------------
+
+// card-mod puts its own element into the card
+const drop = (el) => el.localName !== "card-mod" && el.remove();
+const alike = (a, b) => a.nodeName === b.nodeName && a.getAttribute?.("key") === b.getAttribute?.("key");
+
+// Makes the content of `box` the same as that of `next` and keeps every element that stays.
+// A card built anew on every change flickers and loses taps and the focus. An element
+// that may come or go tells with `key` which one it is.
+function morph(box, next) {
+  let old = box.firstChild;
+  for (const el of [...next.childNodes]) {
+    let hit = old;
+    // text only counts right here: the spaces behind a button must not skip that button
+    while (hit && !alike(hit, el)) hit = el.nodeType === Node.ELEMENT_NODE ? hit.nextSibling : null;
+    if (!hit) {
+      box.insertBefore(el, old);
+      continue;
+    }
+    while (old !== hit) {
+      const gone = old;
+      old = old.nextSibling;
+      drop(gone);
+    }
+    old = hit.nextSibling;
+    if (hit.nodeType !== Node.ELEMENT_NODE) {
+      if (hit.nodeValue !== el.nodeValue) hit.nodeValue = el.nodeValue;
+      continue;
+    }
+    // elements of Home Assistant may have added something of their own
+    const foreign = el.localName.includes("-");
+    if (!foreign) for (const { name } of [...hit.attributes]) if (!el.hasAttribute(name)) hit.removeAttribute(name);
+    for (const { name, value } of el.attributes) if (hit.getAttribute(name) !== value) hit.setAttribute(name, value);
+    if (!foreign || el.firstChild) morph(hit, el);
+    // what was picked does not follow the attributes
+    if (hit.localName === "input" && hit.value !== el.value) hit.value = el.value;
+    if (hit.localName === "select" && hit.selectedIndex !== el.selectedIndex) hit.selectedIndex = el.selectedIndex;
+  }
+  while (old) {
+    const gone = old;
+    old = old.nextSibling;
+    drop(gone);
+  }
+}
+
 class EmberCard extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
-    this._sig = null;
-    this._pending = {}; // deviceId → { target, at } and `${id}:led` → { rgb, at }
-    this._timers = {};
+    this._devices = null;
+    this._pending = {}; // `${deviceId}:${one of PICKS}` → { value, sent, timer }: picked, not reported yet
+    this._picking = null; // { dev, color } while the color picker is open
     this._error = "";
     this._lastBattery = {}; // deviceId → last battery level before it fell asleep (null = none found)
 
@@ -203,23 +273,29 @@ class EmberCard extends HTMLElement {
       if (el.disabled) return;
       const { act, entity, dev } = el.dataset;
       if (act === "step") this._step(dev, Number(el.dataset.dir));
-      if (act === "toggle") this._call("switch", "toggle", entity);
+      if (act === "toggle") {
+        // a new state may come in between pressing and letting go: what was pressed counts
+        const on = this._pressed ?? el.getAttribute("aria-checked");
+        this._call("switch", on === "true" ? "turn_off" : "turn_on", entity);
+      }
       if (act === "more") this._moreInfo(entity);
     });
     this.shadowRoot.addEventListener("change", (e) => {
       const el = e.target;
-      if (el.matches?.("select[data-act='preset']") && el.value) {
-        this._call("select", "select_option", el.dataset.entity, { option: el.value });
+      const { act, dev } = el.dataset;
+      if (act === "preset" && el.value) {
+        // the preset brings its own target
+        this._drop(`${dev}:target`);
+        this._pick(dev, "preset", el.value);
       }
-      if (el.matches?.("input[data-act='led']")) {
-        const rgb = fromHex(el.value);
-        this._pending[`${el.dataset.dev}:led`] = { rgb, at: Date.now() };
-        this._call("light", "turn_on", el.dataset.entity, { rgb_color: rgb });
-        this._refresh();
+      if (act === "led") {
+        this._picking = null;
+        this._pick(dev, "led", fromHex(el.value));
       }
     });
     // row: hold action after half a second, Enter/Space as tap
     this.shadowRoot.addEventListener("pointerdown", (e) => {
+      this._pressed = e.target.closest("[data-act='toggle']")?.getAttribute("aria-checked");
       const tile = e.target.closest("[data-tap]");
       if (!tile || e.target.closest("[data-act]") || !this._config.hold_action) return;
       this._held = false;
@@ -233,19 +309,23 @@ class EmberCard extends HTMLElement {
       this.shadowRoot.addEventListener(ev, () => clearTimeout(this._holdTimer), true);
     }
     this.shadowRoot.addEventListener("keydown", (e) => {
+      this._pressed = null;
       const tile = e.target.matches?.("[data-tap]") ? e.target : null;
       if (tile && (e.key === "Enter" || e.key === " ")) {
         e.preventDefault();
         this._action(tile.dataset.tap, "tap");
       }
     });
-    // keep the card still while a drop-down or the color picker is open
-    this.shadowRoot.addEventListener("focusin", (e) => {
-      if (e.target.matches?.("select, input")) this._hold = true;
+    // new states must not take the color out of an open picker
+    this.shadowRoot.addEventListener("input", (e) => {
+      const { act, dev } = e.target.dataset;
+      if (act === "led") this._picking = { dev, color: e.target.value };
     });
     this.shadowRoot.addEventListener("focusout", () => {
-      this._hold = false;
-      setTimeout(() => this._refresh(), 0);
+      if (!this._picking) return;
+      this._picking = null;
+      // later: the focus also goes when a redraw takes the input away
+      setTimeout(() => this._update(), 0);
     });
   }
 
@@ -317,18 +397,19 @@ class EmberCard extends HTMLElement {
       devices: [].concat(config.devices || config.device_id || []),
       hide: [].concat(config.hide || []),
     };
-    this._sig = null;
-    if (this._hass) this._update();
-  }
-
-  set hass(hass) {
-    this._hass = hass;
     this._update();
   }
 
-  _refresh() {
-    this._sig = null;
-    if (this._hass) this._update();
+  set hass(hass) {
+    const old = this._hass;
+    this._hass = hass;
+    // most changes in Home Assistant are about other devices
+    if (
+      this._devices?.every((dev) => Object.values(dev.e).every((id) => old.states[id] === hass.states[id])) &&
+      ["language", "entities", "devices"].every((k) => old[k] === hass[k])
+    )
+      return;
+    this._update();
   }
 
   _t(key, vars = {}) {
@@ -371,7 +452,7 @@ class EmberCard extends HTMLElement {
   _battery(dev) {
     const st = this._st(dev, "battery_percent");
     const charging = st?.attributes?.battery_charging === true || this._st(dev, "power")?.state === "on";
-    return { st, v: this._num(st), charging };
+    return { st, v: num(st), charging };
   }
 
   _awake(dev) {
@@ -422,19 +503,71 @@ class EmberCard extends HTMLElement {
     } catch (_) {
       /* no history (recorder off or no access): the row just says asleep */
     }
-    this._refresh();
+    this._update();
   }
 
   // ---- actions ---------------------------------------------------------------
 
+  // True if Home Assistant took it.
   async _call(domain, service, entity, data = {}) {
-    if (!entity) return;
-    try {
+    if (!entity) return false;
+    if (this._error) {
       this._error = "";
+      this._update();
+    }
+    try {
       await this._hass.callService(domain, service, { entity_id: entity, ...data });
+      return true;
     } catch (err) {
       this._error = this._t("error", { msg: err?.message || err });
-      this._refresh();
+      this._update();
+      return false;
+    }
+  }
+
+  // Shows a picked value until the device reports it. It goes out after `delay` ms.
+  _pick(devId, what, value, delay = 0) {
+    const dev = this._devices.find((d) => d.id === devId);
+    if (!dev) return;
+    const key = `${devId}:${what}`;
+    this._drop(key);
+    this._pending[key] = { value, sent: false, timer: setTimeout(() => this._send(dev, what, key), delay) };
+    this._update();
+  }
+
+  async _send(dev, what, key) {
+    const p = this._pending[key];
+    // no answer: back to the reported value
+    p.timer = setTimeout(() => {
+      this._drop(key);
+      this._update();
+    }, 15000);
+    const [domain, service, field] = PICKS[what].action;
+    p.sent = await this._call(domain, service, dev.e[PICKS[what].key], { [field]: p.value });
+    if (this._pending[key] !== p) return; // another one was picked meanwhile
+    if (!p.sent) this._drop(key);
+    this._update();
+  }
+
+  _drop(key) {
+    clearTimeout(this._pending[key]?.timer);
+    delete this._pending[key];
+  }
+
+  _reported(dev, what) {
+    return PICKS[what].read(this._st(dev, PICKS[what].key));
+  }
+
+  _shown(dev, what) {
+    return this._pending[`${dev.id}:${what}`]?.value ?? this._reported(dev, what);
+  }
+
+  // Picked values the device reports by now are no longer pending.
+  _settle(dev) {
+    for (const what of Object.keys(PICKS)) {
+      const p = this._pending[`${dev.id}:${what}`];
+      const reported = this._reported(dev, what);
+      if (p?.sent && reported != null && PICKS[what].same(p.value, reported)) this._drop(`${dev.id}:${what}`);
     }
   }
 
@@ -456,65 +589,28 @@ class EmberCard extends HTMLElement {
     return { min: Number(a.min ?? 48.8), max: Number(a.max ?? 63), step, unit: a.unit_of_measurement || "°C" };
   }
 
-  // Shown target: the value just picked until the device reports it (15 s at most).
-  _target(dev) {
-    const p = this._pending[dev.id];
-    if (p && Date.now() - p.at < 15000) return p.target;
-    return this._num(this._st(dev, "target_temp"));
-  }
-
-  _ledColor(dev) {
-    const p = this._pending[`${dev.id}:led`];
-    if (p && Date.now() - p.at < 15000) return p.rgb;
-    return this._st(dev, "led")?.attributes?.rgb_color || null;
-  }
-
   // Plus/minus change the shown value at once and send it after a short pause,
   // so several taps become one Bluetooth write.
   _step(devId, dir) {
     const dev = this._devices.find((d) => d.id === devId);
     if (!dev) return;
     const { min, max, step } = this._limits(dev);
-    const cur = this._target(dev);
+    const cur = this._shown(dev, "target");
     if (cur == null) return;
     const next = Math.min(max, Math.max(min, Number((Math.round((cur + dir * step) / step) * step).toFixed(1))));
-    this._pending[devId] = { target: next, at: Date.now() };
-    clearTimeout(this._timers[devId]);
-    this._timers[devId] = setTimeout(() => {
-      this._pending[devId].at = Date.now();
-      this._call("number", "set_value", dev.e.target_temp, { value: next });
-    }, 700);
-    this._refresh();
+    this._pick(devId, "target", next, 700);
   }
 
   // ---- rendering -------------------------------------------------------------
 
   _update() {
-    if (!this._config || this._hold) return;
-    const hass = this._hass;
+    if (!this._config || !this._hass) return;
     const devices = this._discover();
     this._devices = devices;
     for (const dev of devices) {
-      const p = this._pending[dev.id];
-      const reported = this._num(this._st(dev, "target_temp"));
-      if (p && reported != null && Math.abs(reported - p.target) < 0.05 && Date.now() - p.at > 1000) delete this._pending[dev.id];
-      const l = this._pending[`${dev.id}:led`];
-      const rgb = this._st(dev, "led")?.attributes?.rgb_color;
-      if (l && rgb && rgb.every((v, i) => Math.abs(v - l.rgb[i]) <= 3)) delete this._pending[`${dev.id}:led`];
+      this._settle(dev);
+      if (this._picking?.dev === dev.id && !this._awake(dev)) this._picking = null;
     }
-    const ids = devices.flatMap((d) => Object.values(d.e));
-    const sig = JSON.stringify([
-      ids.map((id) => {
-        const s = hass.states[id];
-        return [s?.state, s?.attributes?.rgb_color, s?.attributes?.battery_charging, s?.attributes?.options];
-      }),
-      this._pending,
-      this._error,
-      this._config,
-      hass.language,
-    ]);
-    if (sig === this._sig) return;
-    this._sig = sig;
 
     if (this._row) return this._renderTiles(devices);
     this.removeAttribute("hidden");
@@ -533,18 +629,25 @@ class EmberCard extends HTMLElement {
     const shown = active.length + resting.length;
 
     let body = "";
-    if (!devices.length) body = `<div class="note">${this._t("no_device")}</div>`;
-    if (active.length) body += `<div class="list cols-${esc(this._config.max_columns)}">${active.map((d) => this._renderAwake(d)).join("")}</div>`;
-    if (resting.length) body += `<div class="rest">${resting.map((d) => this._renderRow(d)).join("")}</div>`;
+    if (!devices.length) body = `<div class="note" key="note">${this._t("no_device")}</div>`;
+    if (active.length) body += `<div key="list" class="list cols-${esc(this._config.max_columns)}">${active.map((d) => this._renderAwake(d)).join("")}</div>`;
+    if (resting.length) body += `<div class="rest" key="rest">${resting.map((d) => this._renderRow(d)).join("")}</div>`;
 
-    const title = this._config.title ? `<div class="title">${esc(this._config.title)}</div>` : "";
-    const err = this._error ? `<div class="msg" role="alert">${esc(this._error)}</div>` : "";
-    this.shadowRoot.innerHTML = `<style>${this._css()}</style>
-      <ha-card class="${devices.length && !shown ? "hidden" : ""}">${title}${body}${err}</ha-card>`;
+    const title = this._config.title ? `<div class="title" key="title">${esc(this._config.title)}</div>` : "";
+    this._draw(`<ha-card class="${devices.length && !shown ? "hidden" : ""}">${title}${body}${this._msg()}</ha-card>`);
   }
 
-  _num(st) {
-    return st && !OFF.includes(st.state) && Number.isFinite(Number(st.state)) ? Number(st.state) : null;
+  // Style and container are made once; later draws only change what is different.
+  _draw(html) {
+    if (!this._box) {
+      const style = document.createElement("style");
+      style.textContent = this._css();
+      this._box = document.createElement("div");
+      this.shadowRoot.append(style, this._box);
+    }
+    const next = document.createElement("template");
+    next.innerHTML = html;
+    morph(this._box, next.content);
   }
 
   _fmtTemp(v, unit) {
@@ -621,7 +724,7 @@ class EmberCard extends HTMLElement {
     const b = this._battery(dev);
     const rowState = awake ? this._batState(b.v, b.charging) : this._batState(this._lastBattery[dev.id]?.value, false);
     return `
-      <div class="row ${awake ? "" : "asleep"}">
+      <div class="row ${awake ? "" : "asleep"}" key="${esc(dev.id)}">
         ${this._pic(dev, 0, null, !awake, rowState)}
         <div class="text">
           <div class="r-name">${esc(dev.name)}</div>
@@ -635,16 +738,16 @@ class EmberCard extends HTMLElement {
     const state = this._st(dev, "state")?.state;
     const color = STATE_COLOR[state] || "var(--primary-text-color)";
     const curSt = this._st(dev, "current_temp");
-    const temp = this._num(curSt);
-    const level = this._num(this._st(dev, "liquid_level"));
+    const temp = num(curSt);
+    const level = num(this._st(dev, "liquid_level"));
     const { st: bat, v: batVal, charging } = this._battery(dev);
     const ctrl = this._st(dev, "temperature_control");
     const ctrlOn = ctrl?.state === "on";
     const lim = this._limits(dev);
-    const target = this._target(dev);
-    const pending = !!this._pending[dev.id];
+    const target = this._shown(dev, "target");
+    const pending = !!this._pending[`${dev.id}:target`];
     const led = this._st(dev, "led");
-    const rgb = this._ledColor(dev);
+    const rgb = this._shown(dev, "led");
     const empty = state === "empty";
     const statusText = state ? this._t(`st_${state}`) : this._t("st_unknown");
     const unit = curSt?.attributes?.unit_of_measurement || lim.unit;
@@ -672,14 +775,15 @@ class EmberCard extends HTMLElement {
 
     // controls: preset drop-down and target temperature, like the airfryer card
     const pre = this._st(dev, "temperature_preset");
+    const preset = this._shown(dev, "preset");
     const presetSel =
       ctrlOn && this._shows("presets") && pre?.attributes?.options?.length
-        ? `<select data-act="preset" data-entity="${esc(pre.entity_id)}" aria-label="${this._t("preset")}">
-            ${OFF.includes(pre.state) ? `<option value="" selected>${this._t("preset_none")}</option>` : ""}
+        ? `<select data-act="preset" data-dev="${esc(dev.id)}" aria-label="${this._t("preset")}">
+            ${OFF.includes(preset) ? `<option value="" key="none" selected>${this._t("preset_none")}</option>` : ""}
             ${pre.attributes.options
               .map((o) => {
                 const label = TEXT.en[`p_${o}`] ? this._t(`p_${o}`) : o.replace(/[-_]/g, " ");
-                return `<option value="${esc(o)}" ${pre.state === o ? "selected" : ""}>${esc(label)}</option>`;
+                return `<option value="${esc(o)}" ${preset === o ? "selected" : ""}>${esc(label)}</option>`;
               })
               .join("")}
           </select>`
@@ -694,7 +798,7 @@ class EmberCard extends HTMLElement {
               aria-label="${this._t("raise")}"><ha-icon icon="mdi:plus"></ha-icon></button>
           </div>`
         : "";
-    const controls = presetSel || stepper ? `<div class="controls">${presetSel}${stepper}</div>` : "";
+    const controls = presetSel || stepper ? `<div class="controls" key="controls">${presetSel}${stepper}</div>` : "";
 
     // small things: battery and LED color
     const battery =
@@ -709,13 +813,13 @@ class EmberCard extends HTMLElement {
       led && this._shows("led") && !OFF.includes(led.state)
         ? `<label class="btn small" title="${this._t("led_color")}">
              <span class="swatch" style="background:${rgb ? toHex(rgb) : "var(--disabled-color)"}"></span>${this._t("led")}
-             <input type="color" data-act="led" data-dev="${esc(dev.id)}" data-entity="${esc(led.entity_id)}"
-               value="${rgb ? toHex(rgb) : "#ffffff"}" aria-label="${this._t("led_color")}">
+             <input type="color" data-act="led" data-dev="${esc(dev.id)}"
+               value="${this._picking?.dev === dev.id ? esc(this._picking.color) : rgb ? toHex(rgb) : "#ffffff"}" aria-label="${this._t("led_color")}">
            </label>`
         : "";
-    const extras = battery || ledPick ? `<div class="extras">${battery}${ledPick}</div>` : "";
+    const extras = battery || ledPick ? `<div class="extras" key="extras">${battery}${ledPick}</div>` : "";
 
-    return `<div class="dev">${head}${controls}${extras}</div>`;
+    return `<div class="dev" key="${esc(dev.id)}">${head}${controls}${extras}</div>`;
   }
 
   // Keep warm as the round button (full card and row).
@@ -727,9 +831,13 @@ class EmberCard extends HTMLElement {
       aria-label="${this._t("keep_warm")}"><ha-icon icon="mdi:${on ? "fire" : "fire-off"}"></ha-icon></button>`;
   }
 
+  _msg() {
+    return this._error ? `<div class="msg" key="msg" role="alert">${esc(this._error)}</div>` : "";
+  }
+
   _levelBar(level) {
     if (!this._shows("level") || level == null) return "";
-    return `<div class="bar" role="progressbar" aria-label="${this._t("level")}" aria-valuenow="${Math.round(level)}"
+    return `<div class="bar" key="bar" role="progressbar" aria-label="${this._t("level")}" aria-valuenow="${Math.round(level)}"
       aria-valuemin="0" aria-valuemax="100"><div style="width:${Math.max(0, Math.min(100, level))}%"></div></div>`;
   }
 
@@ -740,20 +848,18 @@ class EmberCard extends HTMLElement {
     const awake = devices.filter((d) => this._awake(d));
     this._lastCount = awake.length;
     this.toggleAttribute("hidden", !awake.length);
-    const err = this._error ? `<div class="msg" role="alert">${esc(this._error)}</div>` : "";
-    this.shadowRoot.innerHTML = `<style>${this._css()}</style>
-      <div class="tiles">${awake.map((d) => this._renderTile(d)).join("")}${err}</div>`;
+    this._draw(`<div class="tiles">${awake.map((d) => this._renderTile(d)).join("")}${this._msg()}</div>`);
   }
 
   _renderTile(dev) {
     const state = this._st(dev, "state")?.state;
     const curSt = this._st(dev, "current_temp");
-    const temp = this._num(curSt);
-    const level = this._num(this._st(dev, "liquid_level"));
+    const temp = num(curSt);
+    const level = num(this._st(dev, "liquid_level"));
     const { v: batVal, charging } = this._battery(dev);
     const ctrl = this._st(dev, "temperature_control");
     const lim = this._limits(dev);
-    const target = this._target(dev);
+    const target = this._shown(dev, "target");
     const unit = curSt?.attributes?.unit_of_measurement || lim.unit;
     const statusText = state ? this._t(`st_${state}`) : this._t("st_unknown");
 
@@ -762,7 +868,7 @@ class EmberCard extends HTMLElement {
     if (state !== "empty" && temp != null) {
       const now = this._fmtTemp(temp, unit);
       const goal = ctrl?.state === "on" && target != null ? this._fmtTemp(target, lim.unit) : now;
-      line = `<span class="t-temp">${esc(now)}${goal !== now ? ` → ${esc(goal)}` : ""}</span> · ${line}`;
+      line = `<span class="t-temp" key="temp">${esc(now)}${goal !== now ? ` → ${esc(goal)}` : ""}</span> · ${line}`;
     }
     // the coloured icon next to the percentage is enough here, no badge on the picture
     const battery =
@@ -771,8 +877,8 @@ class EmberCard extends HTMLElement {
         : "";
     const main = dev.e.current_temp || dev.e.state;
     return `
-      <ha-card class="tile" data-tap="${esc(main)}" role="button" tabindex="0" aria-label="${esc(dev.name)}"><div class="t-in">
-        <div class="t-icon">${this._pic(dev, level, this._ledColor(dev), false)}</div>
+      <ha-card class="tile" key="${esc(dev.id)}" data-tap="${esc(main)}" role="button" tabindex="0" aria-label="${esc(dev.name)}"><div class="t-in">
+        <div class="t-icon">${this._pic(dev, level, this._shown(dev, "led"), false)}</div>
         <div class="text">
           <div class="t-head"><div class="r-name">${esc(dev.name)}</div>${battery}</div>
           <div class="sub t-line">${line}</div>
@@ -794,7 +900,7 @@ class EmberCard extends HTMLElement {
         ${s.handle ? `<path class="handle" d="${s.handle}"/>` : ""}
         <path class="body" d="${s.body}"/>
         <path class="inner" d="${s.inner}"/>
-        ${lvl > 0 ? `<rect class="liquid" x="0" y="${y.toFixed(1)}" width="100" height="100" clip-path="url(#${id}c)"/>` : ""}
+        ${lvl > 0 ? `<rect class="liquid" key="liquid" x="0" y="${y.toFixed(1)}" width="100" height="100" clip-path="url(#${id}c)"/>` : ""}
         <rect x="30" y="92" width="30" height="4" rx="2" style="fill:${glow}"/>
       </svg>`;
   }
@@ -912,7 +1018,7 @@ class EmberCard extends HTMLElement {
       .t-icon .inner { fill: var(--secondary-background-color); }
       .tile .r-name { line-height: 20px; min-width: 0; }
       .t-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-      .t-bat { flex: none; font-size: 12px; line-height: 20px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
+      .t-bat { flex: none; gap: 4px; font-size: 12px; line-height: 20px; color: var(--secondary-text-color); font-variant-numeric: tabular-nums; }
       .t-bat ha-icon { --mdc-icon-size: 14px; }
       .t-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; }
       .t-temp { color: var(--primary-text-color); font-variant-numeric: tabular-nums; }
